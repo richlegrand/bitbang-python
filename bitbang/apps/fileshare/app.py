@@ -266,7 +266,7 @@ def main():
     import argparse
     from bitbang.adapter import add_bitbang_args, bitbang_kwargs
 
-    parser = argparse.ArgumentParser(description='Share files via BitBang')
+    parser = argparse.ArgumentParser(description='Share files via bitBang')
     parser.add_argument('path', help='File or directory to share')
     add_bitbang_args(parser)
     args = parser.parse_args()

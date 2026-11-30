@@ -29,7 +29,7 @@ advisory. If you would rather not be credited, say so.
 
 ## Scope
 
-This is the Python implementation of BitBang. Its security model matches the Go client: the
+This is the Python implementation of bitBang. Its security model matches the Go client: the
 connection is end-to-end encrypted between the peer and the device, and the signaling
 server routes without being able to read the traffic or insert itself into it. Anything
 that breaks that is in scope.

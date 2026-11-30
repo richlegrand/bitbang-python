@@ -9,7 +9,7 @@
 
 `bitbang` wraps a WSGI or ASGI app (Flask, FastAPI, Quart) and prints a URL and QR code. Open the URL in any browser and you're connected to the app -- peer-to-peer, end-to-end encrypted, with no account, no port forwarding. 
 
-This is the Python implementation of [BitBang](https://github.com/richlegrand/bitbang). For remote access to a whole machine (shell, files, proxy) without writing code, see [bitbang-cli](https://github.com/richlegrand/bitbang-cli).
+This is the Python implementation of [bitBang](https://github.com/richlegrand/bitbang). For remote access to a whole machine (shell, files, proxy) without writing code, see [bitbang-cli](https://github.com/richlegrand/bitbang-cli).
 
 
 ## Install
@@ -59,7 +59,7 @@ cd examples/simple_flask && python3 app.py
 
 ## Bundled apps
 
-**Fileshare** shares local files without uploading them to a third-party service. Files transfer directly from your machine to the recipient, and the recipient can upload files back. It's also intended as an example of a simple BitBang application -- it's a straightforward Flask app.
+**Fileshare** shares local files without uploading them to a third-party service. Files transfer directly from your machine to the recipient, and the recipient can upload files back. It's also intended as an example of a simple bitBang application -- it's a straightforward Flask app.
 
 ```
 bitbang-fileshare big_sourcetree.tar.gz       # Share a single file
@@ -135,7 +135,7 @@ Browsers normally connect to web servers over a TCP socket. BitBang replaces thi
 
 ![BitBang Python block diagram](https://raw.githubusercontent.com/richlegrand/bitbang-python/refs/heads/main/assets/bitbang_python.png)
 
-The signaling server brokers the WebRTC handshake, then has no further involvement and never sees application data. The full story -- architecture, trust model, and origin -- is in the [BitBang project README](https://github.com/richlegrand/bitbang), the [whitepaper](https://github.com/richlegrand/bitbang/blob/main/whitepaper.md), and [Trustless Signaling](https://github.com/richlegrand/bitbang/blob/main/trustless-signaling.md) document.
+The signaling server brokers the WebRTC handshake, then has no further involvement and never sees application data. The full story -- architecture, trust model, and origin -- is in the [bitBang project README](https://github.com/richlegrand/bitbang), the [whitepaper](https://github.com/richlegrand/bitbang/blob/main/whitepaper.md), and [Trustless Signaling](https://github.com/richlegrand/bitbang/blob/main/trustless-signaling.md) document.
 
 ## License
 

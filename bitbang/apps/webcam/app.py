@@ -23,7 +23,7 @@ def main():
     import argparse
     from bitbang.adapter import add_bitbang_args, bitbang_kwargs
 
-    parser = argparse.ArgumentParser(description='Stream webcam via BitBang')
+    parser = argparse.ArgumentParser(description='Stream webcam via bitBang')
     add_bitbang_args(parser)
     args = parser.parse_args()
 
