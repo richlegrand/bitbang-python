@@ -176,12 +176,12 @@ def _check_binding(req: dict, sdp_fingerprint: str, issued) -> bool:
     return True
 SWSP_CHUNK_SIZE = 16384  # 16KB chunks
 
-BANNER = r"""              ___                ____
- _    _ _    /   \              |   /
-| |__(_) |_ /  - /___ ___  ___ _|  /
-|  _ \ |  _/  - \/ _ `/  \/ _ `/|_/
-|____/_|\_/_____/\_,_/_/_/\_, /(_)
-                         /___/"""
+BANNER = r"""             ___                ____
+ _   _ _    /   \              |   /
+| |_(_) |_ /  ) /___ ___  ___ _|  /
+| _ \ |  _/  ) \/ _ `/  \/ _ `/|_/
+|___/_|\_/_____/\_,_/_/_/\_, /(_)
+                        /___/"""
 
 
 def _default_on_preempted():
