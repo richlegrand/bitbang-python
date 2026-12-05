@@ -24,7 +24,7 @@ def index():
 
     return f'''<!DOCTYPE html>
 <html><body style="font-family: sans-serif; max-width: 500px; margin: 40px auto;">
-<h1>Cookie Test (BitBang Python)</h1>
+<h1>Cookie Test (bitBang Python)</h1>
 <p>{status}</p>
 {action}
 {admin}

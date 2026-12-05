@@ -293,7 +293,7 @@ def main():
     # who embed bitbang in a larger app inherit the polite default.
     @adapter.on_preempted
     def _on_preempt():
-        print("BitBang: another instance with the same UID has taken over. Exiting.")
+        print("bitBang: another instance with the same UID has taken over. Exiting.")
         sys.exit(2)
 
     adapter.run()

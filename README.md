@@ -80,7 +80,7 @@ These options are available from the `BitBangWSGI` constructor (same options for
 
 ```python
 adapter = BitBangWSGI(app,
-    program_name='BitBang',    # Identity name, shows in browser title
+    program_name='bitBang',    # Identity name, shows in browser title
     server='bitba.ng',         # Signaling server (default: bitba.ng)
     ephemeral=False,           # Use a temporary identity (not saved to disk)
     identity_path=None,        # Use a specific identity file

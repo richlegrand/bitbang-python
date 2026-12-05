@@ -201,7 +201,7 @@ def _default_on_preempted():
 def add_bitbang_args(parser):
     """Add common BitBang CLI arguments to an argparse parser."""
     import argparse
-    group = parser.add_argument_group('BitBang options')
+    group = parser.add_argument_group('bitBang options')
     group.add_argument('--ephemeral', action='store_true',
                        help='Use a temporary identity (not saved to disk)')
     group.add_argument('--identity', metavar='PATH',
@@ -354,7 +354,7 @@ class BitBangBase:
 
             @adapter.on_preempted
             def handle():
-                logger.warning("BitBang preempted")
+                logger.warning("bitBang preempted")
                 sys.exit(2)
 
         Signature: ``fn()``. No arguments — there's nothing useful to
