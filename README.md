@@ -3,7 +3,9 @@
 [![Tests](https://github.com/richlegrand/bitbang-python/actions/workflows/tests.yml/badge.svg)](https://github.com/richlegrand/bitbang-python/actions/workflows/tests.yml)
 [![PyPI](https://img.shields.io/pypi/v/bitbang)](https://pypi.org/project/bitbang/)
 [![Python](https://img.shields.io/pypi/pyversions/bitbang)](https://pypi.org/project/bitbang/)
-![License](https://img.shields.io/github/license/richlegrand/bitbang-python)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+This is part of the [bitBang](https://github.com/richlegrand/bitbang) project.
 
 **Turns your local Python web app into a URL you can open from anywhere.**
 
