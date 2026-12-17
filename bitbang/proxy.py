@@ -13,6 +13,18 @@ import urllib.error
 CHUNK_SIZE = 32768
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Hand 3xx responses back as they are. The browser has to see the
+    redirect, or its URL and any Set-Cookie on the 3xx go missing."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# build_opener swaps this in for its default redirect handler.
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
 # -- WSGI reverse proxy ------------------------------------------------------
 
 class ReverseProxyWSGI:
@@ -44,7 +56,7 @@ class ReverseProxyWSGI:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
 
         try:
-            resp = urllib.request.urlopen(req, timeout=30)
+            resp = _opener.open(req, timeout=30)
             status = f"{resp.status} {resp.reason}"
             resp_headers = list(resp.getheaders())
             start_response(status, resp_headers)
@@ -111,8 +123,8 @@ def _iter_response(resp):
 class ReverseProxyASGI:
     """ASGI app that proxies requests to a local HTTP server.
 
-    Uses aiohttp for async HTTP. Runs entirely in the event loop --
-    no threads, no queue bridging.
+    Uses aiohttp for async HTTP (pip install "bitbang[proxy]"). Runs
+    entirely in the event loop -- no threads, no queue bridging.
 
     Usage:
         proxy = ReverseProxyASGI("localhost:8080")
@@ -180,6 +192,7 @@ class ReverseProxyASGI:
         try:
             async with session.request(
                 method, url, headers=headers, data=body or None,
+                allow_redirects=False,
                 timeout=__import__('aiohttp').ClientTimeout(total=30)
             ) as resp:
                 # Send response start

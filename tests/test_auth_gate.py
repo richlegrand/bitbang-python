@@ -31,6 +31,8 @@ def _frame(stream_id: int, flags: int, payload: bytes = b"") -> bytes:
 class _RecordingChannel:
     """Stand-in for an RTCDataChannel that captures sent frames."""
 
+    readyState = "open"
+
     def __init__(self):
         self.sent: list[bytes] = []
 
@@ -88,7 +90,6 @@ def _make_peer(adapter: BitBangBase, client_id: str, pc=None, authenticated=Fals
         'pending_requests': {},
         'browser_ip': '203.0.113.7',
         'verify_nonce': None,
-        'verify_failed': False,
         'authenticated': authenticated,
         'auth_fails': 0,
     }
@@ -171,8 +172,8 @@ def test_syn_after_failed_pin_still_rejected():
     connect = _frame(0, FLAG_SYN, b'{"type":"connect","path":"/","version":3}')
     asyncio.run(adapter.handle_datachannel_message(channel, connect, 'c1'))
 
-    # Wrong PIN. The handler currently sleeps 2s on failure (intentional
-    # brake) — patch it out for test speed.
+    # Wrong PIN. The handler sleeps PIN_FAIL_DELAY on failure (an
+    # intentional brake); patch it out for test speed.
     with _no_pin_fail_sleep():
         wrong = _frame(0, FLAG_SYN, b'{"type":"auth","pin":"0000"}')
         asyncio.run(adapter.handle_datachannel_message(channel, wrong, 'c1'))
@@ -252,17 +253,17 @@ def test_pin_compare_is_constant_time():
 
 
 class _no_pin_fail_sleep:
-    """Context manager that no-ops time.sleep for the duration. Used to
-    skip the 2s pin-fail brake in tests that just want to exercise the
+    """Context manager that zeroes PIN_FAIL_DELAY for the duration. Used
+    to skip the pin-fail brake in tests that just want to exercise the
     flag behavior.
     """
 
     def __enter__(self):
         import bitbang.adapter as m
-        self._orig = m.time.sleep
-        m.time.sleep = lambda s: None
+        self._orig = m.PIN_FAIL_DELAY
+        m.PIN_FAIL_DELAY = 0
         return self
 
     def __exit__(self, *_):
         import bitbang.adapter as m
-        m.time.sleep = self._orig
+        m.PIN_FAIL_DELAY = self._orig

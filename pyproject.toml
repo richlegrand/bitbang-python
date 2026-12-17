@@ -34,6 +34,7 @@ bitbang-webcam = "bitbang.apps.webcam.app:main"
 
 [project.optional-dependencies]
 fastapi = ["fastapi", "uvicorn"]
+proxy = ["aiohttp"]  # for ReverseProxyASGI
 
 [project.urls]
 Homepage = "https://github.com/richlegrand/bitbang-python"

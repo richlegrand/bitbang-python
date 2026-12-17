@@ -22,6 +22,7 @@ Python 3.10 or later.
 pip install bitbang              # Linux / macOS
 python -m pip install bitbang    # Windows (or any platform)
 pip install "bitbang[fastapi]"   # adds FastAPI and uvicorn, for ASGI apps
+pip install "bitbang[proxy]"     # adds aiohttp, for ReverseProxyASGI
 ```
 
 ## Quick test

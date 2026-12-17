@@ -135,7 +135,7 @@ def decrypt_oaep(private_key, ciphertext: bytes) -> bytes:
 
     The browser uses SubtleCrypto with `{name: 'RSA-OAEP', hash: 'SHA-256'}`
     and no label; this is the matching decrypt. Used to unwrap the
-    bidirectional-verify payload ({fingerprint, nonce, code}) that the
+    bidirectional-verify payload ({fp, nonce, code, challenge}) that the
     browser delivers on the WebRTC answer.
     """
     return private_key.decrypt(

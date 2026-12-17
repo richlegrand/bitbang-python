@@ -36,18 +36,13 @@ def challenge_payload(**over):
 
 
 def test_challenge_form_accepted():
-    assert _check_binding(challenge_payload(), FP, ISSUED) is True
+    _check_binding(challenge_payload(), FP, ISSUED)
 
 
 def test_payload_fits_the_key():
     # As browsers write it: JSON.stringify, no spaces.
     size = len(json.dumps(challenge_payload(), separators=(',', ':')))
     assert size <= 190, size
-
-
-def test_older_form_accepted_as_replayable():
-    p = {'fingerprint': FP.lower(), 'nonce': b64(b'x' * 16), 'code': 'ABCDEFGHIJK'}
-    assert _check_binding(p, FP, ISSUED) is False
 
 
 @pytest.mark.parametrize('payload, issued', [
@@ -59,7 +54,8 @@ def test_older_form_accepted_as_replayable():
     ({k: v for k, v in challenge_payload(fingerprint=FP).items() if k != 'fp'}, ISSUED),  # mixed
     (challenge_payload(fingerprint=FP), ISSUED),                              # both fingerprints
     (challenge_payload(), None),                                              # none issued
-    ({'fingerprint': ':'.join(['CD'] * 32), 'nonce': 'eA=='}, ISSUED),       # old, wrong fp
+    ({'fingerprint': FP.lower(), 'nonce': 'eA==', 'code': 'x'}, ISSUED),     # older form, replayable
+    ({'fingerprint': ':'.join(['CD'] * 32), 'nonce': 'eA=='}, ISSUED),       # older form, wrong fp
     ({'nonce': 'eA=='}, ISSUED),                                              # no fingerprint at all
 ])
 def test_rejected(payload, issued):

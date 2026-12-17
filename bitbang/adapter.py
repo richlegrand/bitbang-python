@@ -37,13 +37,13 @@ Example usage (FastAPI):
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import io
 import json
 import os
 import re
-import socket
 import ssl
 import struct
 import sys
@@ -67,6 +67,7 @@ FLAG_MORE = 0x0002  # non-final fragment of a chunked WS message
 # a data channel at all, but these cap how fast PINs can be guessed.
 MAX_AUTH_FAILS = 3      # wrong PINs tolerated per session before its DC closes
 MAX_UNAUTH_PEERS = 10   # concurrent pre-auth sessions allowed at once
+PIN_FAIL_DELAY = 2.0    # seconds before answering a wrong PIN (Go's pinFailDelay)
 
 # Bounds on WebSocket message reassembly. A peer sending an endless run of
 # FLAG_MORE fragments and never a final chunk would otherwise grow the buffer
@@ -94,7 +95,7 @@ RELAY_GRACE = 8.0  # seconds
 
 # Bidirectional-verify helpers --------------------------------------------
 #
-# The browser RSA-OAEP encrypts {fingerprint, nonce} to the device's pubkey
+# The browser RSA-OAEP encrypts {fp, nonce, code, challenge} to the device's pubkey
 # and rides it on the answer. We decrypt, check the fingerprint against the
 # fingerprint actually in the SDP (a rogue relay rewriting SDPs would
 # mismatch), and reply with sha256(nonce) on stream 0 as soon as the data
@@ -115,18 +116,11 @@ def _extract_dtls_fingerprint(sdp: str) -> str:
 
 # The device challenge (bitbang-docs/device-origins.md, "The device
 # challenge"): every offer carries CHALLENGE_LEN fresh random bytes, and the
-# payload that names them is good for that connection only. Two payload forms:
-#
-#   {fp, nonce, code, challenge}  fp is the answer's DTLS fingerprint as its
-#                                 32 bytes in base64 -- compact, so the payload
-#                                 fits RSA-2048 OAEP's 190 bytes.
-#   {fingerprint, nonce, code}    the older form, fingerprint as SDP writes it.
-#                                 Accepted for now, from connectors that
-#                                 predate the challenge; it can be replayed by
-#                                 whoever captures it.
-#
-# A payload mixing the two is rejected rather than guessed at. Matches
-# checkBinding in the CLI's internal/peer/verify.go.
+# payload that names them is good for that connection only. The payload is
+# {fp, nonce, code, challenge}, where fp is the answer's DTLS fingerprint as
+# its 32 bytes in base64 -- compact, so the payload fits RSA-2048 OAEP's 190
+# bytes. The older {fingerprint, nonce, code} form could be replayed by
+# whoever captured it, so it is refused, as the ESP32's verify_binding.c does.
 CHALLENGE_LEN = 16
 
 
@@ -134,28 +128,19 @@ class VerifyError(Exception):
     """The payload is not bound to this connection."""
 
 
-def _check_binding(req: dict, sdp_fingerprint: str, issued) -> bool:
+def _check_binding(req: dict, sdp_fingerprint: str, issued) -> None:
     """Check a decrypted payload belongs to this connection.
 
     sdp_fingerprint is the answer SDP's, as _extract_dtls_fingerprint gives
     it; issued is the challenge this connection's offer carried, or None.
-    Returns True for the challenge form, False for an acceptable payload in
-    the older (replayable) form, and raises VerifyError otherwise.
+    Raises VerifyError if the payload isn't bound to this connection.
     """
     if not sdp_fingerprint:
         raise VerifyError("no sha-256 fingerprint in answer SDP")
-    has_fp, has_challenge = 'fp' in req, 'challenge' in req
-    if not has_fp and not has_challenge:
-        claimed = req.get('fingerprint')
-        if not isinstance(claimed, str) or not claimed:
-            raise VerifyError("payload has no fingerprint")
-        if claimed.upper() != sdp_fingerprint:
-            raise VerifyError(
-                f"DTLS fingerprint mismatch: browser claimed {claimed}, "
-                f"SDP has {sdp_fingerprint} — possible rogue relay")
-        return False
-    if not (has_fp and has_challenge) or 'fingerprint' in req:
-        raise VerifyError("payload mixes the challenge and older forms")
+    if 'fingerprint' in req:
+        raise VerifyError("payload is in the older, replayable form")
+    if 'fp' not in req or 'challenge' not in req:
+        raise VerifyError("payload has no fp or challenge")
     if not issued or len(issued) != CHALLENGE_LEN:
         raise VerifyError("payload names a challenge, but this connection issued none")
     try:
@@ -172,8 +157,9 @@ def _check_binding(req: dict, sdp_fingerprint: str, issued) -> bool:
     if len(want) != 32 or not hmac.compare_digest(fp, want):
         raise VerifyError(
             f"DTLS fingerprint mismatch: browser claimed {fp.hex()}, "
-            f"SDP has {sdp_fingerprint} — possible rogue relay")
-    return True
+            f"SDP has {sdp_fingerprint}, possible rogue relay")
+
+
 SWSP_CHUNK_SIZE = 16384  # 16KB chunks
 
 BANNER = r"""             ___                ____
@@ -313,6 +299,9 @@ class BitBangBase:
         self._pin_callback = None
         self.ws_target = None  # Set to "host:port" to enable WebSocket bridging
         self.peers = {}  # client_id -> {'pc': RTCPeerConnection, 'channel': DataChannel}
+        # Strong references to tasks nobody awaits, so the loop can't
+        # garbage-collect them mid-flight.
+        self._bg_tasks = set()
 
         # Set via the @on_connection_request decorator below. Defaults to
         # None, in which case handle_request falls back to its own print().
@@ -437,8 +426,16 @@ class BitBangBase:
         """
         return {}
 
-    def _resolve_turn_ips(self, ice_servers):
+    def _spawn(self, coro):
+        """Run a coroutine as a task, holding a reference until it finishes."""
+        task = asyncio.ensure_future(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _resolve_turn_ips(self, ice_servers):
         """Resolve TURN server hostnames to IPs for relay detection."""
+        loop = asyncio.get_running_loop()
         ips = set()
         for server in ice_servers:
             urls = server.get('urls', [])
@@ -449,9 +446,10 @@ class BitBangBase:
                     host = url.split(':')[1] if ':' in url else None
                     if host:
                         try:
-                            ips.add(socket.gethostbyname(host))
-                        except socket.gaierror:
-                            pass
+                            infos = await loop.getaddrinfo(host, None)
+                        except OSError:
+                            continue
+                        ips.update(info[4][0] for info in infos)
         return ips
 
     def get_ice_servers(self):
@@ -558,7 +556,7 @@ class BitBangBase:
             return True
 
         if data['type'] == 'error':
-            if data.get('message') == 'protocol_too_old':
+            if self._error_code(data) == 'protocol_too_old':
                 print("\nPlease upgrade bitbang:")
                 print("  pip install --upgrade bitbang\n")
             else:
@@ -580,7 +578,7 @@ class BitBangBase:
             # default catching uncaught exceptions so a buggy callback
             # can't strand us in a bad state), set the storm-breaker
             # flag, and let connect() exit cleanly.
-            if msg_type == 'error' and data.get('message') == 'preempted':
+            if msg_type == 'error' and self._error_code(data) == 'preempted':
                 self._preempted = True
                 try:
                     self._on_preempted()
@@ -591,7 +589,9 @@ class BitBangBase:
             if msg_type == 'request':
                 if self.debug:
                     print("Received connection request", data)
-                await self.handle_request(ws, data)
+                # A task, so one peer's ICE gathering doesn't hold up every
+                # other peer's answers and candidates.
+                self._spawn(self.handle_request(ws, data))
 
             elif msg_type == 'answer':
                 if self.debug:
@@ -605,6 +605,12 @@ class BitBangBase:
 
             elif msg_type == 'error':
                 print(f"Signaling error: {data.get('message')}")
+
+    @staticmethod
+    def _error_code(data):
+        """The token of a server error: `code`, or `message` from a server
+        that predates `code` (signaling.md section 5)."""
+        return data.get('code') or data.get('message')
 
     def _add_ice_candidate(self, data):
         """Parse a remote ICE candidate and feed it to the peer connection.
@@ -707,11 +713,7 @@ class BitBangBase:
 
             # Clean up previous connection for this client if any
             if client_id in self.peers:
-                old_task = self.peers[client_id].get('relay_gate_task')
-                if old_task is not None and not old_task.done():
-                    old_task.cancel()
-                await self.peers[client_id]['pc'].close()
-                del self.peers[client_id]
+                await self._drop_peer(client_id)
                 if self.debug:
                     print(f"Cleaned up previous connection for {client_id}")
 
@@ -720,12 +722,24 @@ class BitBangBase:
             if self._count_unauth_live() >= MAX_UNAUTH_PEERS:
                 print(f"Rejecting connection from {client_id}: too many pending "
                       f"sessions ({MAX_UNAUTH_PEERS})")
+                await self._send_peer_error(ws, client_id, "device_busy")
                 return
 
             # Create peer connection with ICE servers from signaling server
             ice_servers = message.get('ice_servers') or []
             self._last_ice_servers = ice_servers
-            turn_ips = self._resolve_turn_ips(ice_servers)
+            turn_ips = await self._resolve_turn_ips(ice_servers)
+            if client_id in self.peers:
+                # A newer request for this client took over while we resolved.
+                return
+            # Requests run concurrently, so check the cap again now that the
+            # resolve has yielded. Nothing below awaits before the peer is
+            # stored, so this check and the insert can't be interleaved.
+            if self._count_unauth_live() >= MAX_UNAUTH_PEERS:
+                print(f"Rejecting connection from {client_id}: too many pending "
+                      f"sessions ({MAX_UNAUTH_PEERS})")
+                await self._send_peer_error(ws, client_id, "device_busy")
+                return
             pc = RTCPeerConnection(self._build_rtc_config(ice_servers))
 
             # Allow subclasses to add media tracks
@@ -745,13 +759,13 @@ class BitBangBase:
                 # browser can't set it itself); used to attribute bad-code
                 # attempts to a source IP in the log.
                 'browser_ip': message.get('browser_ip', ''),
-                # Bidirectional-verify state — set by handle_answer when the
-                # browser delivers the encrypted payload riding on the SDP.
+                # Bidirectional-verify state, set by handle_answer once the
+                # encrypted payload riding on the SDP checks out. A payload
+                # that doesn't drops the peer before DTLS starts.
                 'verify_nonce': None,
                 # This connection's challenge, sent in its offer. Taken out
                 # by handle_answer, so no second answer can name it.
                 'challenge': os.urandom(CHALLENGE_LEN),
-                'verify_failed': False,
                 # SECURITY: SWSP authentication gate. Flipped True only
                 # after a successful stream-0 connect (no PIN required)
                 # or stream-0 auth (correct PIN). Until then, no non-zero
@@ -772,29 +786,31 @@ class BitBangBase:
                 'saw_direct': False,      # any host/srflx candidate seen yet?
                 'relay_gate_task': None,  # the grace timer task
                 'relay_resolved': False,  # relay decision final (injected or suppressed)
+                # Reaped by _drop_peer: in-flight request tasks, WS bridge
+                # readers by stream, local WebSockets by stream, and each
+                # ASGI request's disconnect event.
+                'tasks': set(),
+                'ws_tasks': {},
+                'ws_conns': {},
+                'disconnects': set(),
+                'auth_busy': False,       # a PIN check is in flight
             }
 
             @channel.on("open")
             def on_open():
                 self._log_connection_type(pc, turn_ips)
                 peer = self.peers.get(client_id)
-                if peer is None:
-                    return
-                if peer['verify_failed']:
-                    if self.debug:
-                        print(f"Verify failed for {client_id} — closing without nonce reply")
-                    asyncio.ensure_future(pc.close())
+                if peer is None or peer['pc'] is not pc:
                     return
                 nonce = peer.get('verify_nonce')
                 if not nonce:
                     if self.debug:
-                        print(f"No bidirectional-verify nonce for {client_id} — closing")
-                    asyncio.ensure_future(pc.close())
+                        print(f"No bidirectional-verify nonce for {client_id}, closing")
+                    self._spawn(self._drop_peer(client_id, pc))
                     return
                 # First stream-0 frame: hash(nonce) so the browser knows the
                 # device actually decrypted the payload (and so possesses
                 # the private key for the UID's pubkey).
-                import hashlib
                 self._send_control(channel, {
                     "type": "verify_nonce_hash",
                     "hash": base64.b64encode(hashlib.sha256(nonce).digest()).decode('ascii'),
@@ -803,6 +819,18 @@ class BitBangBase:
             @channel.on("message")
             async def on_message(msg, cid=client_id):
                 await self.handle_datachannel_message(channel, msg, cid)
+
+            # The session is a single channel, so once it closes the peer
+            # is done. Waiting for connectionState would take until ICE
+            # consent runs out when the browser just goes away.
+            @channel.on("close")
+            def on_close(cid=client_id, this_pc=pc):
+                self._spawn(self._drop_peer(cid, this_pc))
+
+            @pc.on("connectionstatechange")
+            def on_conn_state(cid=client_id, this_pc=pc):
+                if this_pc.connectionState in ("closed", "failed"):
+                    self._spawn(self._drop_peer(cid, this_pc))
 
             @pc.on("iceconnectionstatechange")
             def on_ice_state(cid=client_id, this_pc=pc):
@@ -830,13 +858,12 @@ class BitBangBase:
 
     async def _create_and_send_offer(self, ws, pc, client_id):
         """Gather ICE candidates and send the offer to the browser."""
-        # Create Offer
+        # aiortc's setLocalDescription waits for ICE gathering, so the
+        # local description already carries every candidate.
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
-
-        # Wait for ICE gathering to complete (aiortc bundles candidates in SDP)
-        while pc.iceGatheringState != "complete":
-            await asyncio.sleep(0.1)
+        if self.peers.get(client_id, {}).get('pc') is not pc:
+            return  # dropped or replaced while gathering
         if self.debug:
             print(f"ICE gathering complete for {client_id}")
 
@@ -911,24 +938,25 @@ class BitBangBase:
         return streams
 
     async def handle_answer(self, websocket, message):
-        """Handle answer from browser - set remote description and run bidirectional verify.
+        """Handle answer from browser: run bidirectional verify, then set the remote description.
 
-        The browser rides an RSA-OAEP-encrypted {fingerprint, nonce} payload
-        on the answer. We decrypt with the device's private key, confirm the
-        fingerprint matches the one in the SDP (a rogue relay rewriting SDPs
-        would mismatch), and stash the nonce so the data-channel `open`
-        handler can reply with sha256(nonce). If verification fails we mark
-        the peer so `on_open` closes the connection without sending anything.
+        The browser rides an RSA-OAEP-encrypted {fp, nonce, code, challenge}
+        payload on the answer. We decrypt with the device's private key,
+        check the access code, confirm the payload names this connection's
+        challenge and the fingerprint in the SDP (a rogue relay rewriting
+        SDPs would mismatch), and stash the nonce so the data-channel `open`
+        handler can reply with sha256(nonce). All of that happens before
+        setRemoteDescription, as on the ESP32, so a payload that fails never
+        gets as far as DTLS: the peer is dropped instead.
         """
         from .identity import decrypt_oaep
         try:
             client_id = message.get('client_id')
-            if client_id not in self.peers:
+            peer = self.peers.get(client_id)
+            if peer is None:
                 if self.debug:
                     print(f"Unknown client_id in answer: {client_id}")
                 return
-
-            peer = self.peers[client_id]
             pc = peer['pc']
 
             sdp_source = message['sdp']
@@ -941,19 +969,15 @@ class BitBangBase:
             else:
                 sdp_val = sdp_source
 
-            obj = RTCSessionDescription(sdp=sdp_val, type="answer")
-            await pc.setRemoteDescription(obj)
-            if self.debug:
-                print(f"Set remote description with answer for {client_id}")
+            # The challenge is spent by this answer whatever happens to it.
+            issued = peer.pop('challenge', None)
 
             encrypted_b64 = message.get('encrypted_request')
             if not encrypted_b64:
-                peer['verify_failed'] = True
-                print(f"Missing encrypted_request from browser ({client_id}) — bidirectional verify required")
+                print(f"Missing encrypted_request from browser ({client_id}), "
+                      f"bidirectional verify required")
+                await self._drop_peer(client_id, pc)
                 return
-
-            # The challenge is spent by this answer whatever happens to it.
-            issued = peer.pop('challenge', None)
 
             try:
                 ciphertext = base64.b64decode(encrypted_b64)
@@ -963,47 +987,108 @@ class BitBangBase:
                     raise ValueError("payload is not an object")
                 nonce = base64.b64decode(req['nonce'])
                 claimed_code = req.get('code', '')
+                if not isinstance(claimed_code, str):
+                    raise ValueError("code is not a string")
             except Exception as e:
-                peer['verify_failed'] = True
                 print(f"Could not decrypt/parse encrypted_request from {client_id}: {e}")
+                await self._drop_peer(client_id, pc)
                 return
 
-            # Check the access code before anything else — a wrong code
-            # should never reveal whether the fingerprint matched. Use
-            # constant-time compare to avoid leaking the code via timing.
-            if not hmac.compare_digest(claimed_code, self.code):
-                peer['verify_failed'] = True
+            # Check the access code before anything else, so a wrong code
+            # never reveals whether the fingerprint matched. Constant-time
+            # compare to avoid leaking the code via timing.
+            if not hmac.compare_digest(claimed_code.encode('utf-8'), self.code.encode('utf-8')):
                 browser_ip = peer.get('browser_ip') or '?'
-                print(
-                    f"Bad access code from {client_id} (browser_ip={browser_ip}) — "
-                    f"rejecting connection"
-                )
+                print(f"Bad access code from {client_id} (browser_ip={browser_ip}), "
+                      f"rejecting connection")
+                await self._drop_peer(client_id, pc)
+                await self._send_peer_error(websocket, client_id, "bad_code")
                 return
 
             # Bound to this connection: the answer's own fingerprint, and the
             # challenge this connection's offer issued. aiortc's DTLS then
             # holds the connection to the fingerprint in the SDP.
             try:
-                bound = _check_binding(req, _extract_dtls_fingerprint(sdp_val), issued)
+                _check_binding(req, _extract_dtls_fingerprint(sdp_val), issued)
             except VerifyError as e:
-                peer['verify_failed'] = True
                 print(f"Rejecting {client_id}: {e}")
+                await self._drop_peer(client_id, pc)
                 return
-            if not bound:
-                print(f"{client_id} answered without the challenge (an older connector); "
-                      f"its payload is replayable")
 
             peer['verify_nonce'] = nonce
             if self.debug:
                 print(f"Bidirectional verify payload decrypted OK for {client_id}")
 
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp_val, type="answer"))
+            if self.debug:
+                print(f"Set remote description with answer for {client_id}")
+
         except Exception as e:
             print(f"Error handling answer: {e}")
             traceback.print_exc()
 
+    async def _send_peer_error(self, ws, client_id, reason):
+        """Tell one connector why it was refused, the way the ESP32 does.
+
+        The server forwards {type, client_id, message} to that connector,
+        which maps the short code to its own wording (signaling.md
+        section 5)."""
+        try:
+            await ws.send(json.dumps({"type": "error", "client_id": client_id, "message": reason}))
+        except Exception as e:
+            print(f"Could not tell {client_id} about {reason}: {e}")
+
+    async def _drop_peer(self, client_id, pc=None):
+        """Forget a peer and release everything it holds.
+
+        Cancels its relay gate, WS bridge readers and in-flight requests,
+        wakes any ASGI app waiting on a disconnect, closes its local
+        WebSockets, removes half-received uploads, and closes the peer
+        connection. With pc given, only drops the peer if it's still that
+        connection, so a late event can't take down a newer session.
+        Safe to call more than once.
+        """
+        peer = self.peers.get(client_id)
+        if peer is None or (pc is not None and peer.get('pc') is not pc):
+            return
+        del self.peers[client_id]
+
+        current = asyncio.current_task()
+        tasks = [peer.get('relay_gate_task'), *peer.get('ws_tasks', {}).values(),
+                 *peer.get('tasks', ())]
+        for task in tasks:
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+        for event in peer.get('disconnects', ()):
+            event.set()
+
+        for req in peer.get('pending_requests', {}).values():
+            try:
+                req['temp_file'].close()
+                os.unlink(req['temp_path'])
+            except OSError:
+                pass
+        peer.get('pending_requests', {}).clear()
+
+        ws_conns = list(peer.get('ws_conns', {}).values())
+        peer.get('ws_conns', {}).clear()
+        for ws in ws_conns:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+        if peer.get('pc') is not None:
+            try:
+                await peer['pc'].close()
+            except Exception:
+                pass
+        if self.debug:
+            print(f"Dropped peer {client_id}")
+
     # -- WebSocket bridging --------------------------------------------------
 
-    async def _handle_ws_open(self, channel, stream_id, request, peer):
+    async def _handle_ws_open(self, channel, stream_id, request, peer, client_id=None):
         """Handle a WebSocket open request (SYN with type 'websocket')."""
         if not self.ws_target:
             # No target configured, send FIN to reject
@@ -1015,10 +1100,6 @@ class BitBangBase:
 
         if self.debug:
             print(f"WS open: {pathname} (stream={stream_id})")
-
-        # Track this stream as a WebSocket connection
-        if 'ws_conns' not in peer:
-            peer['ws_conns'] = {}
 
         # Forward cookies so the target app can identify the session.
         # Without this, session timeouts fire because WebSocket messages
@@ -1033,10 +1114,16 @@ class BitBangBase:
                                           additional_headers=extra_headers)
         except Exception as e:
             print(f"WS connect failed: {pathname} -> {e}")
-            channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, 0))
+            if channel.readyState == "open":
+                channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, 0))
             return
 
-        peer['ws_conns'][stream_id] = ws
+        if channel.readyState != "open" or self.peers.get(client_id) is not peer:
+            # The session ended while we were connecting.
+            await ws.close()
+            return
+        peer.setdefault('ws_conns', {})[stream_id] = ws
+        limit, sctp = self._get_backpressure_params(client_id)
 
         # Send SYN ack to browser (tells ws-shim the connection is open)
         channel.send(struct.pack('<IHH', stream_id, FLAG_SYN, 0))
@@ -1064,7 +1151,9 @@ class BitBangBase:
                         flags = FLAG_DAT
                         if off + SWSP_CHUNK_SIZE < len(data):
                             flags |= FLAG_MORE
-                        channel.send(struct.pack('<IHH', stream_id, flags, len(chunk)) + chunk)
+                        frame = struct.pack('<IHH', stream_id, flags, len(chunk)) + chunk
+                        if not await self._send_with_backpressure(channel, frame, limit, sctp):
+                            return
             except websockets.exceptions.ConnectionClosed as e:
                 close_code = e.code or 1006
                 close_reason = e.reason or ''
@@ -1077,13 +1166,15 @@ class BitBangBase:
                 # actual close code from the upstream WS instead of synthesizing
                 # 1006. Bootstrap parses this and emits it on the ws-closed
                 # event to ws-shim.
-                fin_meta = json.dumps({'code': close_code, 'reason': close_reason}).encode('utf-8')
-                channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, len(fin_meta)) + fin_meta)
+                if channel.readyState == "open":
+                    fin_meta = json.dumps({'code': close_code, 'reason': close_reason}).encode('utf-8')
+                    channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, len(fin_meta)) + fin_meta)
                 peer['ws_conns'].pop(stream_id, None)
+                peer.setdefault('ws_tasks', {}).pop(stream_id, None)
                 if self.debug:
                     print(f"WS closed: {pathname} (stream={stream_id}) code={close_code} reason={close_reason!r}")
 
-        asyncio.ensure_future(ws_reader())
+        peer.setdefault('ws_tasks', {})[stream_id] = asyncio.ensure_future(ws_reader())
 
     async def _abort_ws_reassembly(self, peer, stream_id, why):
         """Drop one stream that exceeded a reassembly bound.
@@ -1197,7 +1288,7 @@ class BitBangBase:
             "routing": "direct",
         }, fin=True)
 
-    def _handle_control_message(self, channel, payload, client_id=None):
+    async def _handle_control_message(self, channel, payload, client_id=None):
         """Handle control messages on streamId 0 (connect/auth handshake)."""
         try:
             msg = json.loads(payload.decode('utf-8'))
@@ -1229,48 +1320,63 @@ class BitBangBase:
                 self._send_ready(channel)
 
         elif msg.get('type') == 'auth':
-            pin = msg.get('pin', '')
-            path = '/'
-            if client_id and client_id in self.peers:
-                path = self.peers[client_id].get('connect_path', '/')
+            peer = self.peers.get(client_id) if client_id else None
+            if peer is not None:
+                # aiortc runs each message as its own task, so without this
+                # pipelined guesses would all wait out the delay at once.
+                if peer.get('auth_busy'):
+                    if self.debug:
+                        print("Ignoring auth while another is being checked")
+                    return
+                peer['auth_busy'] = True
+            try:
+                await self._handle_auth(channel, msg.get('pin', ''), peer, client_id)
+            finally:
+                if peer is not None:
+                    peer['auth_busy'] = False
 
-            if self._verify_pin(path, pin):
-                print("PIN auth succeeded")
-                # Set authenticated BEFORE sending the result, same
-                # ordering reason as above.
-                if client_id and client_id in self.peers:
-                    self.peers[client_id]['authenticated'] = True
-                self._send_control(channel, {"type": "auth_result", "success": True}, fin=True)
-                # The browser's handshake loop waits for `ready` after a
-                # successful auth_result — without this it hangs. (Same
-                # latent bug we fixed earlier on the Go side; reaching
-                # parity here.)
-                self._send_ready(channel)
-            else:
-                fails = 0
-                if client_id and client_id in self.peers:
-                    self.peers[client_id]['auth_fails'] += 1
-                    fails = self.peers[client_id]['auth_fails']
-                print(f"PIN auth failed ({fails}/{MAX_AUTH_FAILS})")
-                # Same intentional pause as the Go side's pinFailDelay:
-                # bounds an attacker's rate without meaningfully hurting
-                # a human who mistyped. asyncio.sleep would be cleaner
-                # in the async path, but _handle_control_message is sync
-                # and this code path is rare enough that blocking the
-                # event loop briefly is acceptable.
-                time.sleep(2.0)
-                self._send_control(channel, {"type": "auth_result", "success": False}, fin=True)
-                # After too many wrong PINs, tear down the channel; further
-                # guesses then require a brand-new WebRTC handshake.
-                if fails >= MAX_AUTH_FAILS and client_id in self.peers:
-                    print("Too many failed PIN attempts — closing connection")
-                    asyncio.ensure_future(self.peers[client_id]['pc'].close())
+    async def _handle_auth(self, channel, pin, peer, client_id):
+        """Check a PIN from stream 0 and answer with auth_result."""
+        if not isinstance(pin, str):
+            pin = ''
+        path = peer.get('connect_path', '/') if peer is not None else '/'
+
+        if self._verify_pin(path, pin):
+            print("PIN auth succeeded")
+            # Set authenticated BEFORE sending the result, same
+            # ordering reason as for connect. Keep the PIN too: every
+            # stream is checked against its own path, so a PIN-free
+            # page can't fetch a protected one (see _path_allowed).
+            if peer is not None:
+                peer['authenticated'] = True
+                peer['pin'] = pin
+            self._send_control(channel, {"type": "auth_result", "success": True}, fin=True)
+            # The browser's handshake loop waits for `ready` after a
+            # successful auth_result; without this it hangs.
+            self._send_ready(channel)
+            return
+
+        fails = 0
+        if peer is not None:
+            peer['auth_fails'] += 1
+            fails = peer['auth_fails']
+        print(f"PIN auth failed ({fails}/{MAX_AUTH_FAILS})")
+        # Same intentional pause as the Go side's pinFailDelay: bounds an
+        # attacker's rate without meaningfully hurting a human who mistyped.
+        await asyncio.sleep(PIN_FAIL_DELAY)
+        if channel.readyState != "open":
+            return
+        self._send_control(channel, {"type": "auth_result", "success": False}, fin=True)
+        # After too many wrong PINs, tear down the session; further
+        # guesses then require a brand-new WebRTC handshake.
+        if fails >= MAX_AUTH_FAILS:
+            print("Too many failed PIN attempts, closing connection")
+            await self._drop_peer(client_id, peer.get('pc'))
 
     def _count_unauth_live(self):
         """Number of currently-live sessions that haven't authenticated.
-        Counts only peers whose connection is still up, so a dropped session
-        frees its slot even though closed peers may linger in self.peers
-        (they're only reaped on reconnect / adapter close)."""
+        Counts only peers whose connection is still up, so a session on its
+        way out frees its slot even before _drop_peer has reaped it."""
         return sum(
             1 for p in self.peers.values()
             if not p.get('authenticated')
@@ -1283,6 +1389,17 @@ class BitBangBase:
         if self._pin_callback:
             return not self._pin_callback(path, '')
         return self.pin is not None
+
+    def _path_allowed(self, peer, path):
+        """Whether this session may open a stream to ``path``.
+
+        Passing the PIN check at ``connect`` covers that one path. With a
+        pin_callback, other paths can have other rules, so each stream is
+        checked against its own path, using the PIN the session entered
+        (if any)."""
+        if not self._pin_required(path):
+            return True
+        return self._verify_pin(path, peer.get('pin', ''))
 
     def _verify_pin(self, path, pin):
         """Verify PIN. Returns True if valid.
@@ -1297,7 +1414,7 @@ class BitBangBase:
           (compare_digest returns False instantly when lengths differ).
 
         Combined with the 2-second pinFailDelay-style sleep on failed
-        auth (see _handle_control_message), this bounds an attacker's
+        auth (see _handle_auth), this bounds an attacker's
         effective rate at ~30 attempts/minute, sequentially, with no
         timing side channel.
 
@@ -1329,7 +1446,7 @@ class BitBangBase:
             # StreamId 0 is reserved for control messages (connect/ready/auth)
             if stream_id == 0:
                 if flags & FLAG_SYN:
-                    self._handle_control_message(channel, payload, client_id)
+                    await self._handle_control_message(channel, payload, client_id)
                 return
 
             peer = self.peers.get(client_id)
@@ -1365,8 +1482,24 @@ class BitBangBase:
                 # SYNs omit it; treat missing as "http" for compatibility.
                 stream_type = request.get('type') or 'http'
 
+                # The PIN rules see the path without its query, so a callback
+                # that compares paths can't be dodged with "/admin?x=1".
+                path = request.get('pathname', '/').split('?', 1)[0]
+                if not self._path_allowed(peer, path):
+                    print(f"Refusing {path}: it needs a PIN this session hasn't entered")
+                    if stream_type == 'websocket':
+                        # A SYN would read as "opened", so a socket is
+                        # refused with a FIN carrying its close code.
+                        fin = json.dumps({'code': 1008, 'reason': 'PIN required'}).encode('utf-8')
+                        channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, len(fin)) + fin)
+                    else:
+                        self._send_error_response(channel, stream_id,
+                                                  "Reload this page to enter its PIN",
+                                                  status=403)
+                    return
+
                 if stream_type == 'websocket':
-                    await self._handle_ws_open(channel, stream_id, request, peer)
+                    await self._handle_ws_open(channel, stream_id, request, peer, client_id)
                     return
                 if stream_type != 'http':
                     # Unknown stream type — send a 500 error response so the
@@ -1384,7 +1517,7 @@ class BitBangBase:
 
                 if flags & FLAG_FIN:
                     # SYN|FIN: complete request in one frame (no body)
-                    await self._handle_swsp_request(channel, stream_id, request, None, client_id=client_id)
+                    await self._run_request(peer, channel, stream_id, request, None, client_id)
                 else:
                     # SYN only: expect body frames to follow
                     content_len = request.get('contentLength', 0)
@@ -1441,7 +1574,8 @@ class BitBangBase:
                         meta['contentLength'] = req_data['bytes']
 
                     try:
-                        await self._handle_swsp_request(channel, stream_id, meta, req_data['temp_file'], client_id=client_id)
+                        await self._run_request(peer, channel, stream_id, meta,
+                                                req_data['temp_file'], client_id)
                     finally:
                         req_data['temp_file'].close()
                         try:
@@ -1453,18 +1587,40 @@ class BitBangBase:
             print(f"Error handling datachannel message: {e}")
             traceback.print_exc()
 
+    async def _run_request(self, peer, channel, stream_id, request, body, client_id):
+        """Run one request, registered on the peer so _drop_peer can cancel it."""
+        task = asyncio.current_task()
+        tasks = peer.setdefault('tasks', set())
+        tasks.add(task)
+        try:
+            await self._handle_swsp_request(channel, stream_id, request, body, client_id=client_id)
+        finally:
+            tasks.discard(task)
+
     async def _handle_swsp_request(self, channel, stream_id, request, body=None, client_id=None):
         """Process SWSP request - subclasses must implement."""
         raise NotImplementedError("Subclasses must implement _handle_swsp_request")
 
-    def _send_error_response(self, channel, stream_id, error_msg):
-        """Send a 500 error response."""
+    def _fail_stream(self, channel, stream_id, error_msg, headers_sent):
+        """End a stream after the app failed. Once the response SYN is out a
+        second one would be a protocol error, so then only a FIN goes."""
+        if channel.readyState != "open":
+            return
+        if headers_sent:
+            channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, 0))
+        else:
+            self._send_error_response(channel, stream_id, error_msg)
+
+    def _send_error_response(self, channel, stream_id, error_msg, status=500):
+        """Send an error response, a 500 unless told otherwise."""
         error_json = json.dumps({
-            "status": 500,
+            "status": status,
             "headers": {"Content-Type": "text/plain"}
         }).encode('utf-8')
         channel.send(struct.pack('<IHH', stream_id, FLAG_SYN, len(error_json)) + error_json)
-        error_body = f"Internal Server Error: {error_msg}".encode('utf-8')
+        if status == 500:
+            error_msg = f"Internal Server Error: {error_msg}"
+        error_body = error_msg.encode('utf-8')
         channel.send(struct.pack('<IHH', stream_id, FLAG_DAT, len(error_body)) + error_body)
         channel.send(struct.pack('<IHH', stream_id, FLAG_FIN, 0))
 
@@ -1507,14 +1663,16 @@ class BitBangBase:
         return limit, sctp
 
     async def _send_with_backpressure(self, channel, frame, limit, sctp):
-        """Send a frame, waiting if the buffer is too full."""
-        while True:
+        """Send a frame, waiting while the buffer is too full.
+
+        Returns False, without sending, if the channel closes first."""
+        while channel.readyState == "open":
             flight = sctp._flight_size if sctp else 0
-            total_backlog = channel.bufferedAmount + flight
-            if total_backlog <= limit:
-                break
+            if channel.bufferedAmount + flight <= limit:
+                channel.send(frame)
+                return True
             await asyncio.sleep(0.01)
-        channel.send(frame)
+        return False
 
     def _extract_multipart_filename(self, data):
         """Extract filename from multipart form data header."""
@@ -1575,9 +1733,8 @@ class BitBangBase:
 
     async def close(self):
         """Close all peer connections and cleanup resources."""
-        for client_id, peer_info in list(self.peers.items()):
-            await peer_info['pc'].close()
-        self.peers.clear()
+        for client_id in list(self.peers):
+            await self._drop_peer(client_id)
 
     def run(self):
         """Run the signaling loop (blocking)."""
@@ -1594,12 +1751,18 @@ class BitBangBase:
 class BitBangWSGI(BitBangBase):
     """BitBang adapter for WSGI apps (Flask, Django)."""
 
+    # Frames the WSGI thread may have queued ahead of the data channel.
+    WSGI_QUEUE_FRAMES = 64
+
     async def _handle_swsp_request(self, channel, stream_id, request, body=None, client_id=None):
         """Process SWSP request through WSGI app.
 
         The WSGI app runs in a thread so that blocking generators (e.g. SSE
-        with time.sleep) don't stall the asyncio event loop. Frames are passed
-        back via an asyncio queue.
+        with time.sleep) don't stall the asyncio event loop. The thread hands
+        frames to the loop with call_soon_threadsafe, and a semaphore holds
+        it to WSGI_QUEUE_FRAMES ahead of the sender. When the stream ends
+        early (channel closed, peer dropped) the thread sees the cancelled
+        flag at its next frame, stops, and closes the app's iterable.
         """
         method = request.get('method', 'GET')
         pathname = request.get('pathname', '/')
@@ -1614,45 +1777,59 @@ class BitBangWSGI(BitBangBase):
 
         limit, sctp = self._get_backpressure_params(client_id)
 
-        # Thread-to-asyncio bridge: the WSGI thread produces frames into a
-        # bounded queue.Queue (thread-safe). The thread blocks on put() when
-        # full, providing natural backpressure. The event loop reads with
-        # run_in_executor wrapping the blocking get().
-        import queue as queue_mod
-        frame_queue = queue_mod.Queue(maxsize=64)
+        loop = asyncio.get_running_loop()
+        frames_q = asyncio.Queue()
+        slots = threading.Semaphore(self.WSGI_QUEUE_FRAMES)
+        cancelled = threading.Event()
         _DONE = object()
 
-        def produce_frames():
-            """Run the WSGI app in a thread, push frames onto the queue."""
+        def push(item):
             try:
-                for frame in self._stream_wsgi_response(stream_id, method, pathname, body, content_type, content_length, headers):
-                    frame_queue.put(frame)  # blocks when queue is full
+                loop.call_soon_threadsafe(frames_q.put_nowait, item)
+            except RuntimeError:
+                pass  # the loop is gone, nobody is listening
+
+        def produce_frames():
+            """Run the WSGI app in a thread, handing frames to the loop."""
+            frames = self._stream_wsgi_response(stream_id, method, pathname, body,
+                                                content_type, content_length, headers)
+            try:
+                for frame in frames:
+                    slots.acquire()
+                    if cancelled.is_set():
+                        break
+                    push(frame)
             except Exception as e:
-                frame_queue.put(e)
+                push(e)
             finally:
-                frame_queue.put(_DONE)
+                try:
+                    frames.close()  # runs the app's result.close()
+                except Exception as e:
+                    print(f"WSGI close failed: {e}")
+                push(_DONE)
 
-        thread = threading.Thread(target=produce_frames, daemon=True)
-        thread.start()
+        threading.Thread(target=produce_frames, daemon=True).start()
 
-        loop = asyncio.get_event_loop()
-
+        headers_sent = False
         try:
             while True:
-                # Blocking get() runs in executor so it doesn't stall the event loop
-                item = await loop.run_in_executor(None, frame_queue.get)
+                item = await frames_q.get()
                 if item is _DONE:
                     break
                 if isinstance(item, Exception):
                     raise item
-                if channel.readyState != "open":
+                slots.release()
+                if not await self._send_with_backpressure(channel, item, limit, sctp):
                     break
-                await self._send_with_backpressure(channel, item, limit, sctp)
+                headers_sent = True  # the first frame is the response SYN
 
         except Exception as e:
             print(f"Error handling SWSP request: {e}")
             traceback.print_exc()
-            self._send_error_response(channel, stream_id, str(e))
+            self._fail_stream(channel, stream_id, str(e), headers_sent)
+        finally:
+            cancelled.set()
+            slots.release()  # wake the thread if it's waiting for a slot
 
     def _stream_wsgi_response(self, stream_id, method, pathname, body=None, content_type='', content_length=0, headers=None):
         """Generator that yields SWSP frames from WSGI response."""
@@ -1765,6 +1942,9 @@ class BitBangWSGI(BitBangBase):
 class BitBangASGI(BitBangBase):
     """BitBang adapter for ASGI apps (FastAPI, Starlette)."""
 
+    # Size of each http.request message when feeding an upload to the app.
+    ASGI_BODY_CHUNK = 64 * 1024
+
     async def _handle_swsp_request(self, channel, stream_id, request, body=None, client_id=None):
         """Process SWSP request through ASGI app."""
         method = request.get('method', 'GET')
@@ -1780,23 +1960,41 @@ class BitBangASGI(BitBangBase):
 
         limit, sctp = self._get_backpressure_params(client_id)
 
+        # Set when the response is done or the session goes away; the app's
+        # receive() then returns http.disconnect.
+        disconnected = asyncio.Event()
+        peer = self.peers.get(client_id)
+        disconnects = peer.setdefault('disconnects', set()) if peer is not None else set()
+        disconnects.add(disconnected)
+
+        headers_sent = False
         try:
-            async for frame in self._stream_asgi_response(stream_id, method, pathname, body, content_type, content_length, req_headers):
-                if channel.readyState != "open":
-                    break
-                await self._send_with_backpressure(channel, frame, limit, sctp)
+            frames = self._stream_asgi_response(stream_id, method, pathname, body, content_type,
+                                                content_length, req_headers, disconnected)
+            async with contextlib.aclosing(frames):
+                async for frame in frames:
+                    if not await self._send_with_backpressure(channel, frame, limit, sctp):
+                        break
+                    headers_sent = True  # the first frame is the response SYN
 
         except Exception as e:
             print(f"Error handling SWSP request: {e}")
             traceback.print_exc()
-            self._send_error_response(channel, stream_id, str(e))
+            self._fail_stream(channel, stream_id, str(e), headers_sent)
+        finally:
+            disconnected.set()
+            disconnects.discard(disconnected)
 
-    async def _stream_asgi_response(self, stream_id, method, pathname, body=None, content_type='', content_length=0, req_headers=None):
+    async def _stream_asgi_response(self, stream_id, method, pathname, body=None, content_type='',
+                                    content_length=0, req_headers=None, disconnected=None):
         """Async generator that yields SWSP frames from ASGI response.
 
         Frames are yielded as the ASGI app produces them, so streaming
-        responses (SSE, chunked transfer) work correctly.
+        responses (SSE, chunked transfer) work correctly. `disconnected`
+        is set by the caller when the session goes away.
         """
+        if disconnected is None:
+            disconnected = asyncio.Event()
 
         # Parse path and query string
         if '?' in pathname:
@@ -1807,14 +2005,6 @@ class BitBangASGI(BitBangBase):
 
         if not path_info.startswith('/'):
             path_info = '/' + path_info
-
-        # Read body data
-        if body is None:
-            body_data = b''
-        elif hasattr(body, 'read'):
-            body_data = body.read()
-        else:
-            body_data = body
 
         # Build ASGI scope headers from forwarded request headers
         headers = []
@@ -1831,7 +2021,9 @@ class BitBangASGI(BitBangBase):
 
         scope = {
             'type': 'http',
-            'asgi': {'version': '3.0'},
+            # 2.4: send() after the client has gone raises (an OSError),
+            # which Starlette takes as a disconnect.
+            'asgi': {'version': '3.0', 'spec_version': '2.4'},
             'http_version': '1.1',
             'method': method,
             'path': path_info,
@@ -1840,14 +2032,27 @@ class BitBangASGI(BitBangBase):
             'server': (self.server, 443),
         }
 
-        # Create receive callable
-        body_sent = False
+        # The body goes to the app in chunks, so an upload spooled to a
+        # temp file is never read into memory whole. One chunk is read
+        # ahead to know whether more_body is true.
+        if body is None:
+            body = b''
+        if hasattr(body, 'read'):
+            reader = body
+        else:
+            reader = io.BytesIO(body)
+        next_chunk = None
+        body_done = False
+
         async def receive():
-            nonlocal body_sent
-            if not body_sent:
-                body_sent = True
-                return {'type': 'http.request', 'body': body_data, 'more_body': False}
-            return {'type': 'http.request', 'body': b'', 'more_body': False}
+            nonlocal next_chunk, body_done
+            if not body_done:
+                chunk = next_chunk if next_chunk is not None else reader.read(self.ASGI_BODY_CHUNK)
+                next_chunk = reader.read(self.ASGI_BODY_CHUNK) if chunk else b''
+                body_done = not next_chunk
+                return {'type': 'http.request', 'body': chunk, 'more_body': not body_done}
+            await disconnected.wait()
+            return {'type': 'http.disconnect'}
 
         # Queue for frames produced by the ASGI send() callback.
         # The ASGI app pushes frames as it produces body chunks;
@@ -1863,6 +2068,8 @@ class BitBangASGI(BitBangBase):
 
         async def send(message):
             nonlocal total_bytes, show_progress, bytes_sent, last_update
+            if disconnected.is_set():
+                raise OSError("client disconnected")
             if message['type'] == 'http.response.start':
                 resp_headers = {}
                 set_cookies = []
@@ -1898,22 +2105,25 @@ class BitBangASGI(BitBangBase):
                             last_update = now
                             self._print_progress(bytes_sent, total_bytes, start_time)
 
-                # If more_body is False (or absent), this is the last chunk
+                # If more_body is False (or absent), this is the last chunk,
+                # and the response counts as sent.
                 if not message.get('more_body', False):
                     await frame_queue.put(_DONE)
+                    disconnected.set()
 
         # Run the ASGI app as a task so we can yield frames as they arrive
         async def run_app():
+            # The end marker is awaited rather than put_nowait, so a full
+            # queue can't lose it. Not on cancellation though: then the
+            # consumer has stopped reading, and a put on a full queue would
+            # wait forever.
             try:
                 await self.app(scope, receive, send)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 await frame_queue.put(e)
-            finally:
-                # Ensure _DONE is sent even if the app didn't signal end-of-body
-                try:
-                    frame_queue.put_nowait(_DONE)
-                except asyncio.QueueFull:
-                    pass
+            await frame_queue.put(_DONE)
 
         app_task = asyncio.create_task(run_app())
 
@@ -1937,5 +2147,3 @@ class BitBangASGI(BitBangBase):
 
         if show_progress:
             self._print_progress(bytes_sent, total_bytes, start_time, done=True)
-
-
