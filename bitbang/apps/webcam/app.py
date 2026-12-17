@@ -1,5 +1,3 @@
-import sys
-
 try:
     from .webcam_adapter import WebcamBitBang
 except ImportError:
@@ -28,16 +26,7 @@ def main():
     args = parser.parse_args()
 
     adapter = WebcamBitBang(app, **bitbang_kwargs(args, program_name='webcam'))
-
-    # CLI override of the library-default on_preempted. The library
-    # default just logs; for an interactive CLI, the right response is
-    # to print a clear line and exit with a distinct code. Library users
-    # who embed bitbang in a larger app inherit the polite default.
-    @adapter.on_preempted
-    def _on_preempt():
-        print("bitBang: another instance with the same UID has taken over. Exiting.")
-        sys.exit(2)
-
+    adapter.exit_on_preempt()
     adapter.run()
 
 

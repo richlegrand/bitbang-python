@@ -4,7 +4,9 @@ ReverseProxyWSGI -- WSGI reverse proxy for use with BitBangWSGI.
 ReverseProxyASGI -- ASGI reverse proxy for use with BitBangASGI.
 
 Both forward requests to a local HTTP server and stream responses
-back through the BitBang WebRTC tunnel.
+back through the BitBang WebRTC tunnel. Each has a ws_target, which the
+adapter bridges WebSockets to unless its own ws_target says otherwise
+(False turns bridging off).
 """
 
 import urllib.request
@@ -25,21 +27,33 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-# -- WSGI reverse proxy ------------------------------------------------------
-
-class ReverseProxyWSGI:
-    """WSGI app that proxies requests to a local HTTP server.
-
-    Usage:
-        proxy = ReverseProxy("localhost:8080")
-        adapter = BitBangWSGI(proxy)
-        adapter.run()
-    """
+class _ProxyTarget:
+    """The target URL, and the WebSocket target the adapter derives from it."""
 
     def __init__(self, target="localhost:5000"):
         if not target.startswith("http"):
             target = f"http://{target}"
         self.target = target.rstrip("/")
+
+    @property
+    def ws_target(self):
+        """host:port (plus any path) for the adapter's ws:// bridge, or None
+        for an https target, which that bridge can't reach."""
+        if self.target.startswith("http://"):
+            return self.target[len("http://"):]
+        return None
+
+
+# -- WSGI reverse proxy ------------------------------------------------------
+
+class ReverseProxyWSGI(_ProxyTarget):
+    """WSGI app that proxies requests to a local HTTP server.
+
+    Usage:
+        proxy = ReverseProxyWSGI("localhost:8080")
+        adapter = BitBangWSGI(proxy)
+        adapter.run()
+    """
 
     def __call__(self, environ, start_response):
         method = environ["REQUEST_METHOD"]
@@ -120,7 +134,7 @@ def _iter_response(resp):
 
 # -- ASGI reverse proxy ------------------------------------------------------
 
-class ReverseProxyASGI:
+class ReverseProxyASGI(_ProxyTarget):
     """ASGI app that proxies requests to a local HTTP server.
 
     Uses aiohttp for async HTTP (pip install "bitbang[proxy]"). Runs
@@ -133,9 +147,7 @@ class ReverseProxyASGI:
     """
 
     def __init__(self, target="localhost:5000"):
-        if not target.startswith("http"):
-            target = f"http://{target}"
-        self.target = target.rstrip("/")
+        super().__init__(target)
         self._session = None
 
     async def _get_session(self):

@@ -102,7 +102,7 @@ def add_peer(a, client_id='c1', **extra):
         'pc': FakePC(), 'channel': FakeChannel(), 'pending_requests': {},
         'authenticated': True, 'auth_fails': 0, 'auth_busy': False,
         'relay_gate_task': None, 'tasks': set(), 'ws_tasks': {},
-        'ws_conns': {}, 'disconnects': set(),
+        'ws_conns': {}, 'disconnects': set(), 'ws_rx': {},
     }
     peer.update(extra)
     a.peers[client_id] = peer

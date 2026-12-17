@@ -115,6 +115,19 @@ It's called with `pin=''` to ask whether a path needs a PIN (return `True` to
 skip the prompt), and again with whatever was entered. It takes precedence over
 `pin=`.
 
+WebSockets are bridged to a local server named by `ws_target`. Wrapping a
+`ReverseProxyWSGI` or `ReverseProxyASGI` sets it to the proxy's target for you;
+otherwise set it yourself:
+
+```python
+adapter.ws_target = 'localhost:8080'   # ws://localhost:8080/<path>
+adapter.ws_target = False              # never bridge, even for a proxy
+```
+
+The adapter keeps quiet about transfers. For upload and download progress bars
+on stdout, as `bitbang-fileshare` shows, set
+`adapter.transfers = bitbang.transfers.ConsoleTransfers()`.
+
 If your app uses argparse, `add_bitbang_args` and `bitbang_kwargs` wire up the standard CLI flags:
 
 ```python

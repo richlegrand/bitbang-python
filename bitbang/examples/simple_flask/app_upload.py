@@ -1,7 +1,7 @@
 """Simple upload test server on localhost:8080.
 Use with bitbangproxy to test POST/PUT request body proxying."""
 
-from flask import Flask, request, jsonify
+from flask import Flask, request
 
 app = Flask(__name__)
 

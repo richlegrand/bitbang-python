@@ -10,7 +10,6 @@ import os
 import sys
 import threading
 
-import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -82,7 +81,7 @@ def run(coro):
 
 
 def feed(a, peer, stream_id, payload, flags=FLAG_MORE):
-    return a._handle_ws_frame(None, stream_id, flags, payload, peer)
+    return a._handle_ws_frame(stream_id, flags, payload, peer)
 
 
 def test_per_stream_cap_closes_only_that_stream():

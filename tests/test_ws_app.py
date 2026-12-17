@@ -8,7 +8,7 @@ ws_target bridges them together.
 import asyncio
 import threading
 import websockets
-from flask import Flask, Response
+from flask import Flask
 
 app = Flask(__name__)
 

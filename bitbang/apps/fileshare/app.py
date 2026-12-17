@@ -12,15 +12,15 @@ Usage:
 import os
 import sys
 import mimetypes
+import urllib.parse
 
 from flask import Flask, send_file, request, jsonify, abort, render_template
 from bitbang import BitBangWSGI
+from bitbang.transfers import ConsoleTransfers, format_size
 try:
-    from .core import (format_size, get_file_icon, safe_path,
-                       safe_visible_path, should_show)
+    from .core import get_file_icon, safe_visible_path, should_show
 except ImportError:
-    from core import (format_size, get_file_icon, safe_path,
-                      safe_visible_path, should_show)
+    from core import get_file_icon, safe_visible_path, should_show
 
 app = Flask(__name__, template_folder="templates")
 
@@ -28,7 +28,20 @@ app = Flask(__name__, template_folder="templates")
 BASE_PATH = None  # File or directory path
 FILE_MODE = False  # True if sharing single file
 FILE_NAME = None   # Display name for single file mode
-UPLOAD_ENABLED = False
+
+
+class FileshareTransfers(ConsoleTransfers):
+    """Progress on stdout, plus a line for each download asked for."""
+
+    def request(self, method, pathname):
+        if '/download' not in pathname:
+            return
+        query = pathname.partition('?')[2]
+        paths = urllib.parse.parse_qs(query).get('path')
+        if paths:
+            print(f"Download of {paths[0].split('/')[-1]} requested")
+        else:
+            print("Download requested")
 
 
 @app.route('/favicon.ico')
@@ -255,7 +268,6 @@ def info():
     return jsonify({
         'mode': 'browse',
         'root': os.path.basename(BASE_PATH) or 'Files',
-        'upload_enabled': UPLOAD_ENABLED,
         'total_files': total_files,
         'total_size': total_size
     })
@@ -286,16 +298,8 @@ def main():
         print(f"Sharing directory: {BASE_PATH}")
 
     adapter = BitBangWSGI(app, **bitbang_kwargs(args, program_name='fileshare'))
-
-    # CLI override of the library-default on_preempted. The library
-    # default just logs; for an interactive CLI, the right response is
-    # to print a clear line and exit with a distinct code. Library users
-    # who embed bitbang in a larger app inherit the polite default.
-    @adapter.on_preempted
-    def _on_preempt():
-        print("bitBang: another instance with the same UID has taken over. Exiting.")
-        sys.exit(2)
-
+    adapter.transfers = FileshareTransfers()
+    adapter.exit_on_preempt()
     adapter.run()
 
 

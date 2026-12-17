@@ -68,7 +68,7 @@ def admin():
 
 @app.route('/logout', methods=['POST'])
 def logout():
-    resp = make_response(f'''<!DOCTYPE html>
+    resp = make_response('''<!DOCTYPE html>
 <html><body style="font-family: sans-serif; max-width: 500px; margin: 40px auto;">
 <h1>Logged out</h1>
 <p><a href="/">Home</a></p>

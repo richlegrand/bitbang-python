@@ -7,15 +7,15 @@ and travels in the URL fragment, never sent to the signaling server.
 Both are stored in the same identity file.
 
 Encoding: base64url without padding. UID is 22 chars, code is 11 chars.
-The alphabet is ``[A-Za-z0-9_-]`` — URL-safe, stdlib in Python/Go/JS, and
+The alphabet is ``[A-Za-z0-9_-]`` -- URL-safe, stdlib in Python/Go/JS, and
 roughly 35% shorter than the equivalent hex.
 
 Key storage: ~/.bitbang/<program_name>/identity.pem (mode 600)
 The file contains two PEM blocks:
-  - ``PRIVATE KEY``           — PKCS8 RSA private key
-  - ``BITBANG ACCESS CODE``   — base64-wrapped raw 8 random bytes; the
-                                URL-facing string form is the same bytes
-                                encoded as 11 base64url chars
+  - ``PRIVATE KEY``           -- PKCS8 RSA private key
+  - ``BITBANG ACCESS CODE``   -- base64-wrapped raw 8 random bytes; the
+                                 URL-facing string form is the same bytes
+                                 encoded as 11 base64url chars
 
 Legacy identity files (single PEM block, no access code) are rejected on
 load and the user is told to ``--regenerate``; the v3 signaling server
@@ -37,23 +37,10 @@ import secrets
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes, serialization
 
-# Domain separation tag prepended to the challenge nonce before signing.
-# Must match the signaling server's AUTH_DOMAIN.
-#
-# Prevents cross-protocol attacks: without this prefix, a malicious server
-# could send nonce = SHA256(arbitrary_payload) and reuse the device's
-# signature in another context (e.g. firmware verification) that uses the
-# same RSA key. Binding every signature to its purpose makes a signature
-# from one context structurally invalid in any other.
-#
-# Bumped only if the signing scheme itself changes (padding/hash/structure),
-# not when the surrounding protocol version changes.
-AUTH_DOMAIN = b"bitbang-auth-v1:"
-
 # PEM block name for the access code stored alongside the private key.
 ACCESS_CODE_PEM_TYPE = "BITBANG ACCESS CODE"
 
-# Access code length in bytes — 8 bytes = 64 bits, displayed as 11
+# Access code length in bytes -- 8 bytes = 64 bits, displayed as 11
 # base64url chars (no padding).
 ACCESS_CODE_BYTES = 8
 
@@ -76,7 +63,7 @@ def generate_identity():
 
 def generate_access_code() -> str:
     """Generate a fresh 64-bit access code as an 11-char base64url string."""
-    # secrets.token_urlsafe(nbytes) emits base64url without padding —
+    # secrets.token_urlsafe(nbytes) emits base64url without padding --
     # exactly the format we want for URL fragments and JSON payloads.
     return secrets.token_urlsafe(ACCESS_CODE_BYTES)
 
@@ -111,25 +98,6 @@ def public_key_to_base64(public_key) -> str:
     return base64.b64encode(public_bytes).decode('ascii')
 
 
-def public_key_from_base64(b64_str: str):
-    """Decode base64 DER public key."""
-    public_bytes = base64.b64decode(b64_str)
-    return serialization.load_der_public_key(public_bytes)
-
-
-def sign_challenge(private_key, nonce: bytes) -> bytes:
-    """Sign challenge nonce with private key.
-
-    Uses RSASSA-PKCS1v1_5 padding with SHA-256 hash. The signed payload is
-    AUTH_DOMAIN + nonce; see AUTH_DOMAIN comment.
-    """
-    return private_key.sign(
-        AUTH_DOMAIN + nonce,
-        padding.PKCS1v15(),
-        hashes.SHA256()
-    )
-
-
 def decrypt_oaep(private_key, ciphertext: bytes) -> bytes:
     """Decrypt a payload that the browser encrypted with RSA-OAEP/SHA-256.
 
@@ -146,23 +114,6 @@ def decrypt_oaep(private_key, ciphertext: bytes) -> bytes:
             label=None,
         ),
     )
-
-
-def verify_challenge(public_key, nonce: bytes, signature: bytes) -> bool:
-    """Verify challenge signature.
-
-    Mirrors sign_challenge — RSASSA-PKCS1v1_5 + SHA-256 over AUTH_DOMAIN + nonce.
-    """
-    try:
-        public_key.verify(
-            signature,
-            AUTH_DOMAIN + nonce,
-            padding.PKCS1v15(),
-            hashes.SHA256()
-        )
-        return True
-    except Exception:
-        return False
 
 
 def _encode_pem_block(pem_type: str, body: bytes) -> bytes:
@@ -202,7 +153,7 @@ def save_identity(path: str, private_key, code: str):
 
     The file contains the PKCS8 ``PRIVATE KEY`` block followed by a
     ``BITBANG ACCESS CODE`` block. The block body is standard PEM base64
-    of the raw 8 code bytes — the URL-facing string form (`code`) is the
+    of the raw 8 code bytes -- the URL-facing string form (`code`) is the
     same bytes encoded as 11 base64url-no-padding chars; we decode it
     back to raw here.
     """
@@ -256,11 +207,7 @@ def load_or_create_identity(program_name: str = None, ephemeral: bool = False,
         return generate_identity()
 
     if identity_path:
-        private_key, code = load_identity(identity_path)
-        if code is None:
-            _exit_legacy_identity(identity_path)
-        uid = uid_from_public_key(private_key.public_key())
-        return private_key, uid, code
+        return _load_current_identity(identity_path)
 
     home = os.path.expanduser('~')
     if program_name:
@@ -273,11 +220,7 @@ def load_or_create_identity(program_name: str = None, ephemeral: bool = False,
         os.remove(default_path)
 
     if os.path.exists(default_path):
-        private_key, code = load_identity(default_path)
-        if code is None:
-            _exit_legacy_identity(default_path)
-        uid = uid_from_public_key(private_key.public_key())
-        return private_key, uid, code
+        return _load_current_identity(default_path)
 
     # Create new identity
     os.makedirs(bitbang_dir, exist_ok=True)
@@ -285,6 +228,14 @@ def load_or_create_identity(program_name: str = None, ephemeral: bool = False,
     save_identity(default_path, private_key, code)
     print(f"Created new identity: {uid}")
     return private_key, uid, code
+
+
+def _load_current_identity(path: str):
+    """Load (private_key, uid, code), exiting with advice on a legacy file."""
+    private_key, code = load_identity(path)
+    if code is None:
+        _exit_legacy_identity(path)
+    return private_key, uid_from_public_key(private_key.public_key()), code
 
 
 def _exit_legacy_identity(path: str):

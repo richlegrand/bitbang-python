@@ -14,11 +14,7 @@ which is what `OctoPrint-BitBang` consumes via `BitBangASGI`.
 """
 
 import asyncio
-import json
 import struct
-import time
-
-import pytest
 
 from bitbang.adapter import BitBangBase, FLAG_DAT, FLAG_FIN, FLAG_SYN
 
@@ -92,6 +88,13 @@ def _make_peer(adapter: BitBangBase, client_id: str, pc=None, authenticated=Fals
         'verify_nonce': None,
         'authenticated': authenticated,
         'auth_fails': 0,
+        'auth_busy': False,
+        'relay_gate_task': None,
+        'tasks': set(),
+        'ws_tasks': {},
+        'ws_conns': {},
+        'disconnects': set(),
+        'ws_rx': {},
     }
     return adapter.peers[client_id], channel
 

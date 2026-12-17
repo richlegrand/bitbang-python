@@ -1,7 +1,5 @@
 """Test basic page load through WebRTC data channel."""
 
-import pytest
-
 from .frames import device_frame
 
 

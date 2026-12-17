@@ -1,7 +1,5 @@
 """Test file download and upload through the data channel."""
 
-import json
-
 from .frames import device_frame
 
 

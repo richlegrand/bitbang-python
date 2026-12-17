@@ -6,15 +6,6 @@ import os
 SYSTEM_FILES = {'.DS_Store', 'Thumbs.db', 'desktop.ini', '.git', '__pycache__', '.env'}
 
 
-def format_size(size):
-    """Format file size for display."""
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-        if size < 1024:
-            return f"{size:.1f} {unit}" if unit != 'B' else f"{size} {unit}"
-        size /= 1024
-    return f"{size:.1f} PB"
-
-
 def get_file_icon(filename):
     """Get emoji icon for file type."""
     ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''

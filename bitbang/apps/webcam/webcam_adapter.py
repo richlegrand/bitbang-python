@@ -1,8 +1,7 @@
-"""BitBang Webcam adapter - extends PsiWSGI with webcam video track.
+"""BitBang Webcam adapter - extends BitBangWSGI with a webcam video track.
 
-This module provides WebcamPsiWSGI which adds a webcam video track
-to the base PsiWSGI adapter. It uses MediaRelay to share a single
-webcam source across multiple clients.
+WebcamBitBang adds the webcam's video track to every connection, using
+MediaRelay to share a single webcam source across multiple clients.
 
 Usage:
     from flask import Flask

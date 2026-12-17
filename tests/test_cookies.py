@@ -1,8 +1,5 @@
 """Test cookie handling through the label worker's cookie jar."""
 
-import json
-import pytest
-
 from .frames import device_frame
 
 
